@@ -9,25 +9,15 @@
 [![MaiBot](https://img.shields.io/badge/MaiBot-%3E%3D1.3.0-orange.svg)](https://github.com/MaiM-with-u/MaiBot)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-[核心特性](#核心特性) · [七个工具](#七个工具) · [安装与配置](#安装与配置) · [更新日志](#更新日志) · [许可证](#许可证)
+[七个工具](#七个工具) · [安装与配置](#安装与配置) · [更新日志](#更新日志) · [许可证](#许可证)
 
 </div>
 
 ---
 
-## 核心特性
-
-| 维度 | 设计说明 |
-| :--- | :--- |
-| **常驻 NDJSON 守护进程** | 插件启动时拉起单个常驻 `mcp_server.py` 子进程并完成预热，每次调用走毫秒级 stdio NDJSON 通信，超时或异常自动重启自愈 |
-| **麦麦冲浪与 ACG 语义选路** | 内置 16 类娱乐与冲浪语义分类（`meme` 热梗、`slang_en` 英文俚语、`anime` 番剧、`game` Steam 游戏、`baike` 百科、`hot_bili` 等全网实时热榜），同时支持直传底层 `engine` |
-| **正搜与反搜视觉闭环** | 搜配图（`argo_image_search`）回传一组轻量候选图供麦麦亲眼挑选，选中后由 `argo_send_image` 按原分辨率带回并交给 `reply(attach_pic=...)` 发出；以图搜图（`argo_reverse_image`）同走视觉核对 |
-| **聊天图片三通道自动提取** | 反搜聊天图片时依次通过 `maisaka.context.resolve_image`、`message.get_by_id` 与 `message.get_recent` 自动提取目标或最近一张聊天图片，落盘至受 `ARGO_IMAGE_LOCAL_ROOTS` 保护的专属暂存目录 |
-| **后台长任务完成主动唤醒** | `argo_job` 提交独立后台进程后，内置协程自动守候 `rc` 完成信号并调用 `maisaka.proactive.trigger` 携带结果摘要主动唤醒麦麦向群友汇报 |
-
----
-
 ## 七个工具
+
+七个工具共用同一个常驻 `mcp_server.py` 子进程：插件启动时预热，每次调用走毫秒级 stdio NDJSON 通信，超时或异常自动重启自愈。
 
 ### 1. `argo_search`：按语义类别冲浪、查梗、查 ACG 与看热榜
 

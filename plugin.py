@@ -34,11 +34,12 @@ from maibot_sdk import (
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 try:
-    from . import argo_cli, image_helper, worker
+    from . import argo_cli, image_helper, worker, x_posts
 except ImportError:
     import argo_cli  # type: ignore[no-redef]
     import image_helper  # type: ignore[no-redef]
     import worker  # type: ignore[no-redef]
+    import x_posts  # type: ignore[no-redef]
 
 _CACHE_TTL = 300.0
 _CACHE_MAX = 128
@@ -411,14 +412,13 @@ class ArgoPlugin(MaiBotPlugin):
         }
         if mode == "sentiment":
             args["mode"] = mode
-        reply = await self._get_worker().call_tool("argo_search", args, timeout=_X_TIMEOUT)
+        client = self._get_worker()
+        reply = await client.call_tool("argo_search", args, timeout=_X_TIMEOUT)
         if reply.get("error") or reply.get("errors"):
             return {"error": "X 检索失败。"}
-        rows = [
-            row
-            for row in reply.get("results") or reply.get("posts") or []
-            if isinstance(row, dict) and row.get("source") == "grok_x" and row.get("url")
-        ]
+        rows = await x_posts.readable_posts(
+            client, reply.get("results") or reply.get("posts") or []
+        )
         if not rows:
             return {"error": "X 检索未返回可引用的帖子。"}
         return {"results": rows}

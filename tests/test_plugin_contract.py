@@ -216,7 +216,16 @@ class TestSearchFallback:
             [
                 {"posts": [{"title": "B 站视频"}]},
                 {"results": [{"title": "HN 主题", "source": "hackernews"}]},
-                {"posts": [{"source": "grok_x", "url": "https://x.com/u/status/1", "author": "u"}]},
+                {
+                    "posts": [
+                        {
+                            "source": "grok_x",
+                            "url": "https://x.com/u/status/1",
+                            "author": "u",
+                            "text": "正文",
+                        }
+                    ]
+                },
             ]
         )
         out = asyncio.run(
@@ -266,6 +275,95 @@ class TestSearchFallback:
         assert not out["success"] and "X" in out["error"]
         assert fake.timeouts == [70.0] and fake.calls[0][1]["engine"] == "grok_x"
         cli.assert_not_called()
+
+    @pytest.mark.parametrize("social", [False, True])
+    def test_x_empty_citations_read_only_matching_public_posts(self, social):
+        leads = [
+            {
+                "source": "grok_x",
+                "url": f"https://x.com/i/status/{i}",
+                "title": f"X 帖子 {i}",
+                "snippet": "Grok 检索线索（未定位直接引用）",
+            }
+            for i in range(1, 6)
+        ]
+        post = {
+            "url": "https://x.com/author/status/1",
+            "snippet": "原帖内容",
+            "source": "twitter_syndication",
+        }
+        instance, fake = self._instance(
+            [
+                {"results": leads},
+                {"results": [post]},
+                {"results": [post]},
+            ]
+        )
+        request = (
+            instance.handle_social_search(query="q", platforms="x")
+            if social
+            else instance.handle_search(query="q", engine="grok_x")
+        )
+        out = asyncio.run(request)
+        assert out["success"]
+        text = out["content"]
+        assert "@author" in text and post["url"] in text and text.count("原帖内容") == 1
+        assert "检索线索" not in text and "private" not in text and "X 帖子" not in text
+        args = [a for _, a in fake.calls]
+        assert [a["engine"] for a in args] == ["grok_x"] + ["twitter_syndication"] * 2
+        assert [a["query"] for a in args[1:]] == ["1", "2"]
+        assert all(a["include_local"] is False for a in args)
+
+    def test_x_one_summary_skips_all_lookups(self):
+        lead = {"source": "grok_x", "url": "https://x.com/i/status/1"}
+        summary = dict(lead, url="https://x.com/a/status/2", snippet="有效摘要")
+        instance, fake = self._instance([{"results": [lead, summary]}])
+        out = asyncio.run(instance.handle_search(query="q", engine="grok_x"))
+        assert len(fake.calls) == 1 and "有效摘要" in out["content"]
+        assert lead["url"] not in out["content"]
+
+    def test_x_unreadable_posts_are_not_hits(self):
+        lead = {"source": "grok_x", "url": "https://x.com/i/status/1"}
+        instance, fake = self._instance(
+            [
+                {"results": [lead, lead, dict(lead, url="https://x.com/i/status/2")]},
+                {"results": [dict(lead, source="local_files", snippet="private")]},
+                {"error": "private"},
+            ]
+        )
+        out = asyncio.run(instance.handle_search(query="q", engine="grok_x"))
+        assert not out["success"] and "private" not in out["error"]
+        assert [a["query"] for _, a in fake.calls] == ["q", "1", "2"]
+
+    def test_x_shared_deadline_preserves_first_post(self, monkeypatch):
+        assert plugin.x_posts._READ_BUDGET == 3.0
+        monkeypatch.setattr(plugin.x_posts, "_READ_BUDGET", 0.15)
+        leads = [{"source": "grok_x", "url": f"https://x.com/i/status/{i}"} for i in (1, 2)]
+        instance, fake = self._instance([])
+        budgets = []
+
+        async def read(name, args, timeout):
+            if args["engine"] == "grok_x":
+                return {"results": leads}
+            budgets.append(timeout)
+            if args["query"] == "2":
+                await asyncio.Event().wait()
+            await asyncio.sleep(0.03)
+            return {
+                "results": [
+                    {
+                        "source": "twitter_syndication",
+                        "url": "https://x.com/a/status/1",
+                        "snippet": "正文",
+                    }
+                ]
+            }
+
+        fake.call_tool = read
+        request = instance.handle_search(query="q", engine="grok_x")
+        out = asyncio.run(asyncio.wait_for(request, 1))
+        assert out["success"] and "正文" in out["content"]
+        assert 0 < budgets[1] < budgets[0] <= 0.15
 
     def test_unsupported_x_routes_blocked_but_post_lookup_preserved(self):
         instance, fake = self._instance([{"results": [{"title": "单帖"}]}])

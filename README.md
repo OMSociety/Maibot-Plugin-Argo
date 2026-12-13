@@ -40,7 +40,7 @@
 | `code` | `github` | GitHub 开源项目、Mod、脚本与插件 |
 | `web_en` | `tavily` | 英文网页、海外游戏资讯与外网冲浪 |
 
-> **提示**：除语义 `kind` 外，还可传入可选参数 `engine` 直指任意底层 Argo 引擎；`news` 与 `web_en` 走计费源，`limits.enable_paid` 关闭时自动改用中文综合源 `metaso`。
+> **提示**：除语义 `kind` 外，也可传 `engine` 指定引擎。X 关键词只用 `engine=grok_x`，不支持组合引擎或域名筛选。关闭 `limits.enable_paid` 时，`news` 与 `web_en` 改用中文综合源 `metaso`，X 检索停用。
 > `include_domains` / `exclude_domains` 可按域名（含子域）保留或排除结果，涉时事由麦麦自行选定权威来源，判据见 `argo_search` 工具描述。
 
 ### 2. `argo_image_search`：按关键词搜动漫图、表情包梗图与游戏截图
@@ -71,13 +71,14 @@
 
 ### 5. `argo_social_search`：跨平台玩家社区与社媒舆情
 
-- `platforms` 支持逗号分隔组合：`bilibili,twitter,xiaohongshu,reddit,v2ex,hackernews,youtube`（默认 `bilibili,twitter`）。
-- `mode` 支持 `text`（带作者与原帖链接的帖文列表）与 `sentiment`（附带正负面风评倾向汇总）。
+- `platforms` 默认仅查 `bilibili`，可用逗号组合 `bilibili,twitter,xiaohongshu,reddit,v2ex,hackernews,youtube`。`twitter` 和 `x` 指同一平台，合并为一次 Grok X 检索。
+- X 关键词按用量计费。结果提供原帖链接和生成摘要，不可把摘要当作原文。X 检索失败时不重发、不换源，混搜保留其他平台的结果并注明失败。
+- `mode` 支持 `text`（帖文列表）与 `sentiment`（风评分析样本）。
 
 ### 6. `argo_fetch`：网页、攻略长贴、微信公众号与单条推文全文读取
 
 - 自动识别 `mp.weixin.qq.com` 链接并路由至公众号专用提取器；
-- 自动识别 `x.com` / `twitter.com` 的 `/status/` 推文直链并走免登 Syndication 提取全文与互动数据；
+- 自动识别 `x.com` / `twitter.com` 的 `/status/` 推文直链并走免登 Syndication 读取公开帖文，不调用 Grok；
 - 普通网页支持 `focus` 关键词相关性裁剪与 `use_browser=true` 反爬浏览器渲染。
 
 ### 7. `argo_job`：长任务后台执行与完成主动唤醒
@@ -94,6 +95,8 @@
 2. 确认本机已安装 [argo](https://github.com/taxueseek/argo)：默认取环境变量 `ARGO_ROOT`，没有则用用户目录下的 `argo`；密钥文件默认 `%APPDATA%\argo\env`。
 3. 启动或重载 MaiBot。
 
+检索 X 须使用支持 `grok_x` 的 Argo，并在 Argo 配好支持原生 `x_search` 的 Responses API。插件的常驻进程、命令行和后台作业独立使用随包的 `engine_overrides/` 声明，禁用其他 X 关键词渠道，不继承全局自定义引擎，也不修改全局配置。
+
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `plugin.enabled` | `true` | 是否启用插件 |
@@ -102,11 +105,11 @@
 | `argo.env_file` | 空 | 留空默认读取 `%APPDATA%\argo\env` |
 | `argo.proxy` | 空 | 下载搜图与反搜预览图片时使用的 HTTP 代理（留空直连，也可填 `direct`） |
 | `argo.mode` | `fast` | 检索模式：`fast` / `auto` / `deep` / `budget` |
-| `argo.timeout_seconds` | `25` | 单次同步检索超时秒数 |
+| `argo.timeout_seconds` | `25` | 单次同步检索超时秒数；X 关键词请求单独等待 70 秒，仍受底层超时限制 |
 | `limits.max_results` | `5` | 默认返回条数（1–10） |
 | `limits.max_chars` | `1800` | 返回给模型的文本字符上限 |
 | `limits.calls_per_minute` | `10` | 同一会话每分钟最大调用次数 |
-| `limits.enable_paid` | `true` | 是否允许调用 `news`（`deepseek_search`）与 `web_en`（`tavily`）计费源 |
+| `limits.enable_paid` | `true` | 是否允许调用 `news`（`deepseek_search`）、`web_en`（`tavily`）与 X（`grok_x`）计费源 |
 | `jobs.retention_days` | `7` | 作业目录保留天数 |
 | `jobs.max_log_lines` | `20` | 查看状态或唤醒摘要提取的日志尾部行数 |
 | `jobs.job_watch_seconds` | `720` | 提交后台作业后守候完成信号的秒数，超时即停止轮询（默认约 12 分钟） |

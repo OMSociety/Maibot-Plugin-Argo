@@ -20,6 +20,9 @@ from typing import Any, NamedTuple
 
 DEFAULT_ROOT = Path(os.environ.get("ARGO_ROOT") or (Path.home() / "argo"))
 DEFAULT_PYTHON = os.environ.get("ARGO_PYTHON", "")
+_X_OVERRIDES = frozenset({"twitter", "twitter_cli", "fxtwitter", "x_nitter"})
+BLOCKED_ENGINES = _X_OVERRIDES | {"x", "grok_web"}
+_OVERRIDE_DIR = Path(__file__).resolve().with_name("engine_overrides")
 
 
 class KindSpec(NamedTuple):
@@ -90,6 +93,13 @@ def sanitize_no_proxy(val: str) -> str:
 def build_env(env_file: Path | str | None = None) -> dict[str, str]:
     """复制宿主环境并注入 argo 需要的变量。"""
     env = dict(os.environ)
+    # 自动选路直接读取注册表；使用插件自己的声明，避免借用共享进程的引擎表。
+    for source in _X_OVERRIDES:
+        spec = _OVERRIDE_DIR / f"{source}.yaml"
+        if not spec.is_file() or spec.read_bytes().strip() != b"enabled: false":
+            raise OSError(f"缺少有效的引擎禁用声明：{spec.name}")
+    env["ARGO_USER_ENGINES_DIR"] = str(_OVERRIDE_DIR)
+    env["ARGO_NO_DAEMON"] = "1"
     env["PYTHONUTF8"] = "1"
     env.setdefault("PYTHONIOENCODING", "utf-8")
     if env_file:
@@ -309,9 +319,15 @@ def format_social_results(
     max_chars: int = 2000,
 ) -> str:
     """把 argo_social_search 的结果排成带平台、作者与原帖链接的文本。"""
-    results = [r for r in (payload.get("results") or []) if isinstance(r, dict)]
+    results = [
+        r
+        for r in (payload.get("results") or [])
+        if isinstance(r, dict) and r.get("source") != "local_files"
+    ]
     sentiment = payload.get("sentiment_summary")
     lines: list[str] = []
+    if results and payload.get("errors"):
+        lines.append("部分平台未返回结果：" + "；".join(payload["errors"]))
     if isinstance(sentiment, dict) and sentiment:
         summary_str = _pick(sentiment, "summary", "overview", "verdict")
         if summary_str:

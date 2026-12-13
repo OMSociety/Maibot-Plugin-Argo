@@ -67,8 +67,7 @@ class ArgoWorker:
             self.default_timeout = float(default_timeout)
 
     def _build_env(self) -> dict[str, str]:
-        env = dict(os.environ)
-        env["PYTHONUTF8"] = "1"
+        env = argo_cli.build_env(self.argo_env_file)
         env["PYTHONIOENCODING"] = "utf-8"
         # 宿主以 PYTHONSAFEPATH=1 启动时，子进程不会把脚本所在目录放进 sys.path，
         # mcp_server.py 的 `from mcp_handlers import ...` 会直接失败；
@@ -78,13 +77,8 @@ class ArgoWorker:
         existing = env.get("PYTHONPATH") or ""
         prefix = os.pathsep.join(module_roots)
         env["PYTHONPATH"] = f"{prefix}{os.pathsep}{existing}" if existing else prefix
-        if self.argo_env_file:
-            env["ARGO_ENV_FILE"] = self.argo_env_file
         Path(self.temp_image_root).mkdir(parents=True, exist_ok=True)
         env["ARGO_IMAGE_LOCAL_ROOTS"] = self.temp_image_root
-        for key in ("NO_PROXY", "no_proxy"):
-            if key in env:
-                env[key] = argo_cli.sanitize_no_proxy(env[key])
         return env
 
     async def start(self) -> None:
@@ -208,8 +202,10 @@ class ArgoWorker:
     ) -> dict[str, Any]:
         """调用底层 Argo 工具并返回解析后的字典。"""
         effective_timeout = float(timeout or self.default_timeout)
+        # 管道断开时，已写出的付费请求可能仍在服务端执行。
+        attempts = 1 if arguments.get("engine") == "grok_x" else 2
         async with self._lock:
-            for attempt in range(2):
+            for attempt in range(attempts):
                 try:
                     await self._ensure_proc_locked()
                     self._req_id += 1
@@ -224,15 +220,6 @@ class ArgoWorker:
                     }
                     resp = await self._send_and_recv_locked(req, timeout=effective_timeout)
                     break
-                except (EOFError, BrokenPipeError, ConnectionResetError, OSError) as exc:
-                    logger.warning(
-                        "[ArgoWorker] 通信中断 (%s)，正在重启子进程 (attempt=%d)",
-                        exc,
-                        attempt + 1,
-                    )
-                    await self._kill_proc_locked()
-                    if attempt == 1:
-                        return {"error": f"Argo 子进程通信异常: {exc}"}
                 except asyncio.TimeoutError:
                     logger.warning(
                         "[ArgoWorker] 工具 %s 超时 (>%.1fs)，重置子进程",
@@ -241,6 +228,11 @@ class ArgoWorker:
                     )
                     await self._kill_proc_locked()
                     return {"error": f"工具 {tool_name} 执行超时 (>{effective_timeout:.0f}s)"}
+                except (EOFError, OSError) as exc:
+                    logger.warning("[ArgoWorker] 通信中断 (%s)，重置子进程", exc)
+                    await self._kill_proc_locked()
+                    if attempt + 1 == attempts:
+                        return {"error": f"Argo 子进程通信异常: {exc}"}
             else:
                 return {"error": "Argo 子进程调用失败"}
 

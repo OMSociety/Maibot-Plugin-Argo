@@ -5,7 +5,9 @@ import asyncio
 import inspect
 from base64 import b64encode
 from io import BytesIO
+from unittest.mock import Mock
 
+import pytest
 from PIL import Image
 
 import image_helper
@@ -169,9 +171,11 @@ class TestSearchFallback:
         def __init__(self, replies):
             self.replies = list(replies)
             self.calls = []
+            self.timeouts = []
 
         async def call_tool(self, name, arguments, timeout=0.0):
             self.calls.append((name, arguments))
+            self.timeouts.append(timeout)
             return self.replies.pop(0)
 
     def _instance(self, replies):
@@ -200,6 +204,116 @@ class TestSearchFallback:
         out = asyncio.run(instance.handle_search(query="黑神话 悟空", engine="steam"))
         assert out["success"] is True
         assert len(fake.calls) == 1
+
+    def test_social_default_does_not_trigger_paid_search(self):
+        instance, fake = self._instance([{"results": []}])
+        asyncio.run(instance.handle_social_search(query="Python"))
+        [(name, args)] = fake.calls
+        assert name == "argo_social_search" and args["platforms"] == "bilibili"
+
+    def test_x_aliases_share_one_paid_request_in_mixed_search(self):
+        instance, fake = self._instance(
+            [
+                {"posts": [{"title": "B 站视频"}]},
+                {"results": [{"title": "HN 主题", "source": "hackernews"}]},
+                {"posts": [{"source": "grok_x", "url": "https://x.com/u/status/1", "author": "u"}]},
+            ]
+        )
+        out = asyncio.run(
+            instance.handle_social_search(
+                query="Python",
+                platforms="X,twitter, bilibili,HackerNews,x",
+                mode="sentiment",
+                max_results=1,
+            )
+        )
+        assert out["success"] and all(s in out["content"] for s in ("B 站视频", "HN 主题", "@u"))
+        [(_, social), (_, hn), (name, x)] = fake.calls
+        assert social["platforms"] == "bilibili" and hn["engine"] == "hackernews"
+        assert name == "argo_search" and x["domain"] == "social" and x["engine"] == "grok_x"
+        assert x["platforms"] == "twitter" and x["mode"] == "sentiment" and not x["include_local"]
+        assert fake.timeouts == [25.0, 25.0, 70.0]
+
+    def test_paid_switch_disables_x_only_and_surfaces_partial_failure(self):
+        instance, fake = self._instance([{"results": [{"title": "其他平台"}]}])
+        instance.config.limits.enable_paid = False
+        assert not asyncio.run(instance.handle_search(query="q", engine="grok_x"))["success"]
+        assert not asyncio.run(instance.handle_social_search(query="q", platforms="x"))["success"]
+        out = asyncio.run(instance.handle_social_search(query="q", platforms="twitter,v2ex"))
+        assert out["success"] and "X 检索已关闭" in out["content"] and "其他平台" in out["content"]
+        [(_, args)] = fake.calls
+        assert args["platforms"] == "v2ex"
+
+    def test_x_failure_keeps_other_results_without_local_files(self):
+        instance, fake = self._instance(
+            [
+                {"posts": [{"title": "other"}, {"source": "local_files", "title": "private"}]},
+                {"errors": ["grok_x: failed"]},
+            ]
+        )
+        out = asyncio.run(instance.handle_social_search(query="q", platforms="twitter,bilibili"))
+        assert out["success"] and "other" in out["content"] and "X 检索失败" in out["content"]
+        assert "private" not in out["content"] and len(fake.calls) == 2
+
+    @pytest.mark.parametrize(
+        "reply", [{"error": "timeout"}, {"errors": ["failed"]}, {"results": []}]
+    )
+    def test_explicit_grok_failure_never_replays(self, monkeypatch, reply):
+        instance, fake = self._instance([reply])
+        cli = Mock(side_effect=AssertionError("no CLI fallback"))
+        monkeypatch.setattr(plugin.argo_cli, "search", cli)
+        out = asyncio.run(instance.handle_search(query="q", engine=" GroK_X "))
+        assert not out["success"] and "X" in out["error"]
+        assert fake.timeouts == [70.0] and fake.calls[0][1]["engine"] == "grok_x"
+        cli.assert_not_called()
+
+    def test_unsupported_x_routes_blocked_but_post_lookup_preserved(self):
+        instance, fake = self._instance([{"results": [{"title": "单帖"}]}])
+        for engine in (
+            "X",
+            "twitter",
+            "twitter_cli",
+            "x_nitter",
+            "fxtwitter",
+            "grok_web",
+            "github, Twitter_CLI",
+            "grok_x,metaso",
+        ):
+            assert not asyncio.run(instance.handle_search(query="q", engine=engine))["success"]
+        out = asyncio.run(instance.handle_fetch(url="https://x.com/u/status/1"))
+        assert out["success"] and "单帖" in out["content"]
+        [(_, args)] = fake.calls
+        assert args["engine"] == "twitter_syndication" and not args["include_local"]
+
+    def test_hackernews_uses_web_engine_without_local_files(self):
+        rows = [
+            {"source": "local_files", "title": "private"},
+            {"source": "tavily", "title": "private"},
+            {"source": "hackernews", "title": "Python release"},
+        ]
+        instance, fake = self._instance([{"results": rows}])
+        out = asyncio.run(instance.handle_social_search(query="Python", platforms="hackernews"))
+        assert "Python release" in out["content"] and "private" not in out["content"]
+        [(name, args)] = fake.calls
+        assert name == "argo_search" and args["engine"] == "hackernews"
+        assert args["include_local"] is False and "platforms" not in args
+
+    def test_hackernews_mixed_with_social_posts(self):
+        instance, fake = self._instance(
+            [
+                {"posts": [{"source": "v2ex", "title": "V2EX topic"}]},
+                {"results": [{"source": "hackernews", "title": "HN topic"}]},
+            ]
+        )
+        out = asyncio.run(
+            instance.handle_social_search(
+                query="Python", platforms="v2ex, hackernews", mode="sentiment", max_results=1
+            )
+        )
+        assert "V2EX topic" in out["content"] and "HN topic" in out["content"]
+        [(name, social), _] = fake.calls
+        assert name == "argo_social_search"
+        assert social["platforms"] == "v2ex" and social["mode"] == "sentiment"
 
     def test_domain_filters_are_forwarded(self):
         replies = [{"count": 1, "results": [{"title": "t", "url": "https://example.com"}]}]

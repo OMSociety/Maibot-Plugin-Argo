@@ -20,6 +20,7 @@ import asyncio
 import time
 from collections import defaultdict, deque
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ except ImportError:
 _CACHE_TTL = 300.0
 _CACHE_MAX = 128
 _WATCH_POLL_SECONDS = 2
+_X_TIMEOUT = 70.0
 _WEIXIN_HOST = "mp.weixin.qq.com"
 _TWEET_URL_PREFIXES = (
     "https://x.com/",
@@ -142,7 +144,7 @@ class ArgoSection(PluginConfigBase):
     )
     timeout_seconds: int = Field(
         default=25,
-        description="单次检索的秒级上限",
+        description="单次检索超时秒数；X 关键词检索单独等待 70 秒",
         json_schema_extra={"label": "检索超时（秒）"},
     )
 
@@ -170,8 +172,11 @@ class LimitsSection(PluginConfigBase):
     )
     enable_paid: bool = Field(
         default=True,
-        description="是否允许用时事（deepseek_search）/ 英文冲浪（tavily）这两档计费源",
-        json_schema_extra={"label": "允许计费源", "hint": "关闭时自动改用中文综合源 metaso"},
+        description="允许时事、英文冲浪与 X 关键词检索使用计费源",
+        json_schema_extra={
+            "label": "允许计费源",
+            "hint": "关闭后时事与英文改用 metaso，X 关键词检索停用",
+        },
     )
 
 
@@ -393,13 +398,38 @@ class ArgoPlugin(MaiBotPlugin):
                 "Argo 检索桥接器配置已热更新（scope=%s，版本=%s）", scope, version or "未标注"
             )
 
+    async def _search_x(self, query: str, want: int, mode: str = "text") -> dict[str, Any]:
+        if not self.config.limits.enable_paid:
+            return {"error": "X 检索已关闭。"}
+        args = {
+            "query": query,
+            "engine": "grok_x",
+            "domain": "social",
+            "platforms": "twitter",
+            "include_local": False,
+            "max_results": want,
+        }
+        if mode == "sentiment":
+            args["mode"] = mode
+        reply = await self._get_worker().call_tool("argo_search", args, timeout=_X_TIMEOUT)
+        if reply.get("error") or reply.get("errors"):
+            return {"error": "X 检索失败。"}
+        rows = [
+            row
+            for row in reply.get("results") or reply.get("posts") or []
+            if isinstance(row, dict) and row.get("source") == "grok_x" and row.get("url")
+        ]
+        if not rows:
+            return {"error": "X 检索未返回可引用的帖子。"}
+        return {"results": rows}
+
     # ── 工具 1：网上冲浪与分类检索 ──────────────────────────────────
 
     @Tool(
         "argo_search",
         brief_description="网上冲浪、查热梗、查番剧与游戏设定、查百科词条或看全网实时热榜",
         detailed_description=(
-            "麦麦上网查资料、懂新梗、查 ACG 与游戏情报、看热搜的主力工具，毫秒级常驻通道返回。\n"
+            "麦麦上网查资料、懂新梗、查 ACG 与游戏情报、看热搜的主力工具。\n"
             f"优先按语义选 kind：{_KIND_HINT}。\n"
             "选路指南：\n"
             "- 看不懂的抽象话/新梗/流行黑话 -> kind=meme（英文梗/缩写用 kind=slang_en）；\n"
@@ -410,7 +440,8 @@ class ArgoPlugin(MaiBotPlugin):
             "  hot_zhihu / hot_douyin；\n"
             "- 今天刚出的大事/通报 -> kind=news；日常中文综合冲浪 -> kind=web；\n"
             "  外网英文资讯 -> kind=web_en。\n"
-            "若需要直指底层特定引擎，也可填可选参数 engine（填了 engine 会优先于 kind）。\n"
+            "engine 优先于 kind。搜 X 帖子用 engine=grok_x；"
+            "已知帖子链接用 argo_fetch。\n"
             "检索口径：\n"
             "- 不懂、没把握或群友追问时才查，不为在闲聊里显得知道而检索；\n"
             "- 查 ACG、游戏、音乐等具体事物时，结果不对题就用官方原名、日文名或英文名再查一次；"
@@ -481,6 +512,11 @@ class ArgoPlugin(MaiBotPlugin):
 
         kind = str(kwargs.get("kind") or "web").strip().lower()
         explicit_engine = str(kwargs.get("engine") or "").strip().lower()
+        engines = {name.strip() for name in explicit_engine.split(",")}
+        if engines & argo_cli.BLOCKED_ENGINES or (
+            "grok_x" in engines and explicit_engine != "grok_x"
+        ):
+            return fail("不支持该引擎或组合。X 关键词检索请单独指定 grok_x。")
         if explicit_engine in argo_cli.REVERSE_IMAGE_ENGINES:
             return fail(f"{explicit_engine} 是以图搜图引擎，请改调专用工具 argo_reverse_image。")
         if explicit_engine == "metaso_image":
@@ -497,6 +533,17 @@ class ArgoPlugin(MaiBotPlugin):
         stream_id = str(kwargs.get("stream_id") or "")
         if not self._rate_ok(stream_id):
             return fail("查得太快啦，歇几秒钟再试。")
+
+        if explicit_engine == "grok_x":
+            if include_domains or exclude_domains:
+                return fail("X 检索不支持域名筛选。")
+            payload = await self._search_x(query, want)
+            if payload.get("error"):
+                return fail(payload["error"])
+            text = argo_cli.format_social_results(
+                payload, max_items=want, max_chars=int(self.config.limits.max_chars)
+            )
+            return {"success": True, "content": text}
 
         engine, note = argo_cli.resolve_engine(
             kind,
@@ -1100,8 +1147,8 @@ class ArgoPlugin(MaiBotPlugin):
             "想看网友/玩家对某部新番、游戏、更新补丁、热点事件的真实评价、吐槽或爆料时调用。\n"
             "platforms 传逗号分隔的平台名，可选：bilibili, twitter, xiaohongshu, reddit, "
             "v2ex, hackernews, youtube。\n"
-            "mode=text 返回带作者与原帖链接的帖文列表；"
-            "mode=sentiment 额外汇总多平台正负面风评倾向。"
+            "查 X 指定 twitter 或 x，已知帖子链接用 argo_fetch。\n"
+            "mode=text 查看帖子，mode=sentiment 查看用于分析风评的帖子样本。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -1113,14 +1160,14 @@ class ArgoPlugin(MaiBotPlugin):
             ToolParameterInfo(
                 name="platforms",
                 param_type=ToolParamType.STRING,
-                description="逗号分隔的平台列表，默认 bilibili,twitter",
+                description="逗号分隔的平台列表；默认只查 bilibili，查 X 填 twitter 或 x",
                 required=False,
-                default="bilibili,twitter",
+                default="bilibili",
             ),
             ToolParameterInfo(
                 name="mode",
                 param_type=ToolParamType.STRING,
-                description="text（帖文列表）或 sentiment（附带风评情感汇总）",
+                description="text（帖文列表）或 sentiment（风评样本）",
                 enum_values=["text", "sentiment"],
                 default="text",
                 required=False,
@@ -1143,7 +1190,7 @@ class ArgoPlugin(MaiBotPlugin):
         if not query:
             return fail("缺少 query：要在社区搜什么？")
 
-        platforms = str(kwargs.get("platforms") or "bilibili,twitter").strip()
+        platforms = str(kwargs.get("platforms") or "bilibili").lower()
         mode = str(kwargs.get("mode") or "text").strip().lower()
         if mode not in {"text", "sentiment"}:
             mode = "text"
@@ -1153,22 +1200,58 @@ class ArgoPlugin(MaiBotPlugin):
         if not self._rate_ok(stream_id):
             return fail("查得太快啦，歇几秒钟再试。")
 
-        payload = await self._get_worker().call_tool(
-            "argo_social_search",
-            {
-                "query": query,
-                "platforms": platforms,
-                "mode": mode,
-                "max_results": want,
-            },
-            timeout=max(25.0, float(self.config.argo.timeout_seconds)),
-        )
-        if payload.get("error"):
-            return fail(f"社区检索失败：{payload['error']}")
+        # 显式指定 X 引擎时 Argo 会只查 X；Hacker News 则是独立网页源。
+        names = dict.fromkeys(p.strip() for p in platforms.split(",") if p.strip())
+        with_x = "twitter" in names or "x" in names
+        if any(p in argo_cli.BLOCKED_ENGINES - {"twitter", "x"} or p == "grok_x" for p in names):
+            return fail("请填写平台名；查 X 用 twitter 或 x。")
+        others = [p for p in names if p not in {"twitter", "x", "hackernews"}]
+        timeout = max(25.0, float(self.config.argo.timeout_seconds))
+        args = {"query": query, "max_results": want}
+        replies = []
+        if others or not names:
+            social = await self._get_worker().call_tool(
+                "argo_social_search",
+                {**args, "platforms": ",".join(others) or "bilibili", "mode": mode},
+                timeout=timeout,
+            )
+            replies.append(social)
+        if "hackernews" in names:
+            hn = await self._get_worker().call_tool(
+                "argo_search",
+                {**args, "engine": "hackernews", "mode": "fast", "include_local": False},
+                timeout=timeout,
+            )
+            hn["results"] = [
+                row
+                for row in hn.get("results") or []
+                if isinstance(row, dict) and row.get("source") == "hackernews"
+            ]
+            replies.append(hn)
+        if with_x:
+            replies.append(await self._search_x(query, want, mode))
 
+        groups = [reply.get("results") or reply.get("posts") or [] for reply in replies]
+        results = [
+            row
+            for batch in zip_longest(*groups)
+            for row in batch
+            if isinstance(row, dict) and row.get("source") != "local_files"
+        ]
+        errors = []
+        for reply in replies:
+            if reply.get("error"):
+                errors.append(str(reply["error"]))
+            errors.extend(str(e) for e in reply.get("errors") or [])
+        if errors and not results:
+            return fail(f"社区检索失败：{'；'.join(errors)}")
         text = argo_cli.format_social_results(
-            payload,
-            max_items=want * 2,
+            {
+                "results": results,
+                "sentiment_summary": replies[0].get("sentiment_summary"),
+                "errors": errors,
+            },
+            max_items=want * max(2, len(groups)),
             max_chars=int(self.config.limits.max_chars),
         )
         return {"success": True, "content": text}
@@ -1183,7 +1266,7 @@ class ArgoPlugin(MaiBotPlugin):
         detailed_description=(
             "当群友发了一个链接让你看，或者你在 argo_search 里看到某篇攻略/文章想细读时调用。\n"
             "- 自动识别 mp.weixin.qq.com 链接并走公众号专用全文提取；\n"
-            "- 自动识别 x.com / twitter.com 单条推文链接并走免登 Syndication 提取全文与互动数；\n"
+            "- 自动识别 x.com / twitter.com 单条推文链接并读取公开帖文；\n"
             "- 普通网页支持填 focus 关键词按相关性聚焦提取（省篇幅），"
             "遇反爬壳页可设 use_browser=true。"
         ),

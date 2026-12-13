@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
+from unittest.mock import AsyncMock
 
-from argo_cli import sanitize_no_proxy
+import pytest
+
+import argo_cli
+from argo_cli import build_env, sanitize_no_proxy
 from worker import ArgoWorker
 
 
@@ -49,3 +54,50 @@ def test_sanitize_no_proxy_drops_ipv6_loopback():
     assert sanitize_no_proxy("127.0.0.1,localhost,[::1]") == "127.0.0.1,localhost"
     assert sanitize_no_proxy("[::1]") == ""
     assert sanitize_no_proxy("") == ""
+
+
+def test_workers_and_cli_share_isolated_engine_specs(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARGO_USER_ENGINES_DIR", "global")
+    cli = build_env()
+    worker = _worker(temp_image_root=tmp_path)._build_env()
+    folder = Path(cli["ARGO_USER_ENGINES_DIR"])
+    assert worker["ARGO_USER_ENGINES_DIR"] == str(folder)
+    assert cli["ARGO_NO_DAEMON"] == worker["ARGO_NO_DAEMON"] == "1"
+    assert os.environ["ARGO_USER_ENGINES_DIR"] == "global"
+    assert {p.stem for p in folder.glob("*.yaml") if p.read_text().strip() == "enabled: false"} == {
+        "twitter",
+        "twitter_cli",
+        "x_nitter",
+        "fxtwitter",
+    }
+
+
+def test_incomplete_overrides_prevent_launch(monkeypatch, tmp_path):
+    monkeypatch.setattr(argo_cli, "_OVERRIDE_DIR", tmp_path)
+    with pytest.raises(OSError, match="引擎禁用声明"):
+        build_env()
+    for name in ("twitter", "twitter_cli", "x_nitter", "fxtwitter"):
+        (tmp_path / f"{name}.yaml").write_text("enabled: true")
+    with pytest.raises(OSError, match="引擎禁用声明"):
+        build_env()
+
+
+@pytest.mark.parametrize("exc", [asyncio.TimeoutError(), BrokenPipeError(), EOFError()])
+def test_worker_does_not_replay_grok_on_disconnect_or_timeout(exc):
+    worker = _worker()
+    worker._ensure_proc_locked = AsyncMock()
+    worker._kill_proc_locked = AsyncMock()
+    worker._send_and_recv_locked = AsyncMock(side_effect=exc)
+    result = asyncio.run(worker.call_tool("argo_search", {"engine": "grok_x"}, timeout=70))
+    assert result["error"]
+    worker._send_and_recv_locked.assert_awaited_once()
+    worker._kill_proc_locked.assert_awaited_once()
+
+
+def test_worker_can_retry_other_engines_on_disconnect():
+    worker = _worker()
+    worker._ensure_proc_locked = AsyncMock()
+    worker._kill_proc_locked = AsyncMock()
+    worker._send_and_recv_locked = AsyncMock(side_effect=[EOFError(), {"error": "second"}])
+    assert asyncio.run(worker.call_tool("argo_search", {"engine": "github"})) == {"error": "second"}
+    assert worker._send_and_recv_locked.await_count == 2

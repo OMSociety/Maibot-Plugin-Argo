@@ -7,7 +7,7 @@
 [![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](_manifest.json)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![MaiBot](https://img.shields.io/badge/MaiBot-%3E%3D1.3.0-orange.svg)](https://github.com/MaiM-with-u/MaiBot)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MIT-NA](https://img.shields.io/badge/license-MIT--NA-green.svg)](LICENSE)
 
 [七个工具](#七个工具) · [安装与配置](#安装与配置) · [更新日志](#更新日志) · [许可证](#许可证)
 
@@ -126,4 +126,4 @@
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源，作者 [OMSociety](https://github.com/OMSociety)。
+本项目采用 [MIT-NA（MIT No Anthropic）许可证](LICENSE)，作者 [OMSociety](https://github.com/OMSociety)。
